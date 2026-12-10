@@ -17,23 +17,48 @@ services:
       app:
         condition: service_healthy
 
+  gateway-db:
+    # Banco do LiteLLM: exigido para chaves virtuais, orçamento e gasto por chave (docs/adr/0006).
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: litellm
+      POSTGRES_DB: litellm
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "litellm", "-d", "litellm"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks: [backend]
+
   gateway:
     image: ghcr.io/berriai/litellm:v1.102.1
-    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    # start.sh sobe o proxy e cria as chaves virtuais de gateway/keys.json
+    entrypoint: ["sh", "/gateway/start.sh"]
     environment:
       FAKE_OPENAI_KEY: ${FAKE_OPENAI_KEY}
       FAKE_ANTHROPIC_KEY: ${FAKE_ANTHROPIC_KEY}
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      GATEWAY_APP_KEY: ${GATEWAY_APP_KEY}
+      GOV_BUDGET_KEY: ${GOV_BUDGET_KEY}
+      GOV_RPM_KEY: ${GOV_RPM_KEY}
+      DATABASE_URL: postgresql://litellm:litellm@gateway-db:5432/litellm
+    ports:
+      - "4000:4000"
     volumes:
-      - ./gateway/config.yaml:/app/config.yaml:ro
-    networks: [frontend, backend]
+      - ./gateway:/gateway:ro
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness')"]
+      # saudável só quando o proxy responde e a chave da aplicação já existe
+      test: ["CMD", "python", "/gateway/healthcheck.py"]
       interval: 3s
-      timeout: 3s
-      retries: 40
+      timeout: 5s
+      retries: 60
+      start_period: 10s
+    networks: [frontend, backend]
     depends_on:
       provider-fake:
+        condition: service_healthy
+      gateway-db:
         condition: service_healthy
 
   app:
@@ -41,7 +66,8 @@ services:
     # Sem env_file: o .env tem as chaves dos providers, que só o gateway recebe.
     environment:
       GATEWAY_URL: http://gateway:4000
-      GATEWAY_API_KEY: ${LITELLM_MASTER_KEY}
+      # chave virtual da aplicação (orçamento e rpm próprios); nunca a master key
+      GATEWAY_API_KEY: ${GATEWAY_APP_KEY}
     volumes:
       - ./data:/data:ro
     # A app não alcança o provider-fake: só a rede do gateway e da borda.

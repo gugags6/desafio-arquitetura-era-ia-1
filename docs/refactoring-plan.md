@@ -271,6 +271,40 @@ Verificações do piloto:
 
 A medição bateu com a projeção em todos os componentes, então a escala seguiu a ordem planejada.
 
+### Escala incremental, passo a passo
+
+A primeira execução da escala (commit `fb2a851`) migrou as três features e fez a limpeza num único bloco, com testes só no fim. Para cumprir "testes depois de cada mudança, métrica depois de cada grupo", a escala foi refeita incrementalmente a partir do commit do piloto (`9c74a22`), em 2026-12-10, e o resultado final conferido contra a tag `v2-decoupled`.
+
+Cada passo foi validado do mesmo jeito: rebuild da `app` (com conferência de que o código dentro da imagem era o da etapa), suíte de caracterização inteira, contagem de requisições de inferência no log do gateway contra as chamadas no `/admin/calls`, resolução de `provider-fake` a partir da `app`, chaves de provider no ambiente da `app` e métrica.
+
+| Passo | Mudança | Suíte | Gateway / provider | App alcança o provider? | Chaves na app |
+|---|---|---|---|---|---|
+| piloto | classification | 30/30 | 5 / 13 | sim | 2 |
+| A | + extraction (`order-extraction`, `InvalidOrderNumber`) | 30/30 | 10 / 13 | sim | 2 |
+| B | + suggestion (`reply-suggestion`; 1ª pelo caminho Anthropic via gateway) | 30/30 | 12 / 13 | sim | 2 |
+| C | + report (`topics-report`, `InvalidPeriod`) | 30/30 | 13 / 13 | sim | 2 |
+| D | limpeza: `llm` só com o adaptador, `config` sem chaves/URLs/modelos, sem SDK `anthropic`, `app` sem `env_file` e só na rede `frontend` | 30/30 | 13 / 13 | **não** (`gaierror`) | **0** |
+
+Métrica por passo (só os componentes que mudam):
+
+| component | piloto | A | B | C | D (= v2) |
+|---|---|---|---|---|---|
+| llm (ca,ce → i, d) | 4,2 → 0.33, **0.67** | 3,2 → 0.40, **0.60** | 2,2 → 0.50, 0.50 | 1,2 → 0.67, 0.33 | 1,1 → 0.50, 0.50 |
+| config (ca) | 6 | 5 | 4 | 4 | 3 |
+| ports (ca) | 2 | 3 | 4 | 5 | 5 |
+| extraction (ce → i, d) | 3 → 0.75, 0.25 | 2 → 0.67, 0.33 | = | = | = |
+| suggestion (ce → i, d) | 3 → 0.75, 0.25 | = | 2 → 0.67, 0.33 | = | = |
+| report (ce → i, d) | 4 → 0.80, 0.20 | = | = | 4 → 0.80, 0.20 | = |
+
+Em negrito, os passos em que `llm` estava na zona de dor. No D, o resultado ficou idêntico à tag: `git diff v2-decoupled -- app/ compose.yaml` vazio.
+
+O que a sequência mostra:
+
+- **A métrica acompanhou o desenho.** `llm` sai da zona de dor quando o número de features que o importam cai para o ponto em que só o `main` e uma feature restam (passo B). Na v2 ele fica com `Ca = 1`.
+- **Onde a métrica e o desenho divergem.** Do passo C para o D, o D de `llm` *sobe* de 0,33 para 0,50, porque a limpeza removeu a dependência `llm → config` (o adaptador passou a receber tudo pelo construtor) e isso reduz o I. Pela fórmula parece piora; pelo desenho é melhora: uma dependência a menos, configuração lida num só lugar e nenhuma chave de provider no componente. A mudança foi mantida. É o caso concreto de "a métrica orienta, não decide".
+- **No `report`, a métrica não muda** (troca `llm` por `ports`, `Ce` continua 4), embora a dependência concreta tenha sido invertida. Mais um sinal de que o número sozinho não descreve a qualidade da dependência.
+- **"Todas as chamadas passam pelo gateway" e "nenhuma chamada direta é possível" são critérios diferentes.** O passo C já cumpria o primeiro (13/13), mas só o D cumpre o segundo: até ali, a `app` ainda tinha as chaves e a rota até o provider.
+
 ### Depois da escala (v2)
 
 | component | ca | ce | i | a | d |
@@ -306,6 +340,7 @@ Igual à projeção do item 7. `llm` saiu da zona de dor (D de 0,80 para 0,50), 
   - rodada depois do piloto e depois da escala, sempre sem edição (30/30 nas três vezes);
   - teste verde só foi aceito com tráfego conferido: contagem de requisições da `app` no log do gateway igual ao número de chamadas no `/admin/calls` (13 = 13 na v2).
 - **Como a métrica foi usada:** a medição real do piloto e a da v2 foram comparadas componente a componente com as projeções. Ambas bateram. Uma divergência teria levado à revisão do plano antes de seguir.
+- **Escala refeita incrementalmente:** a primeira execução migrou as três features e fez a limpeza num único bloco. Ela foi refeita passo a passo (A–D acima), com a suíte e a métrica a cada passo, e o resultado foi conferido como idêntico à tag `v2-decoupled`.
 - **Correções feitas durante o trabalho:**
   - A primeira contagem no log do gateway deu zero, porque o filtro procurava `/v1/chat/completions` e o SDK chama `/chat/completions`. Foi tratada como erro de verificação, não como sucesso, e refeita.
   - Um `docker compose up --build` logo depois de um `git checkout` reaproveitou a imagem antiga. Desde então, toda reconstrução é seguida de uma conferência do arquivo dentro do container.

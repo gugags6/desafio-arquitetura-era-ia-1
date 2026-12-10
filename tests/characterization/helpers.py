@@ -1,6 +1,7 @@
 """Dados e asserções compartilhados pela suíte de caracterização."""
 
 import json
+import time
 from pathlib import Path
 
 import httpx
@@ -47,6 +48,34 @@ def post(client: httpx.Client, path: str, body) -> httpx.Response:
     if isinstance(body, str):
         return client.post(path, content=body, headers={"Content-Type": "application/json"})
     return client.post(path, json=body)
+
+
+def sse_events(response: httpx.Response) -> list[tuple[str, dict]]:
+    """Eventos de um stream SSE, na ordem: ("message", data) para `data:` sem `event:`."""
+    events, event = [], "message"
+    for line in response.iter_lines():
+        if line.startswith("event: "):
+            event = line.removeprefix("event: ")
+        elif line.startswith("data: "):
+            events.append((event, json.loads(line.removeprefix("data: "))))
+            event = "message"
+    return events
+
+
+def run_report(client: httpx.Client, path: str, body, wait_seconds: float = 120) -> httpx.Response:
+    """Asynchronous Request-Reply: pede o relatório (202), acompanha o status e segue o 303 até o resultado."""
+    accepted = post(client, path, body)
+    assert accepted.status_code == 202, accepted.text
+    status_url = accepted.headers["location"]
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        status = client.get(status_url)
+        if status.status_code == 303:
+            return client.get(status.headers["location"])
+        assert status.status_code == 200, status.text
+        assert status.json()["state"] in ("pending", "running"), status.text
+        time.sleep(0.5)
+    raise AssertionError(f"relatório não concluído em {wait_seconds} s")
 
 
 # ---- entradas inválidas das features que recebem {ticket_id, text} (corpos 422 observados) ----

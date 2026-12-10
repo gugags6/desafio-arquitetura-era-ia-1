@@ -1,11 +1,13 @@
-"""F2: POST /tickets/reply-suggestion -> {ticket_id, suggestion} (síncrono na v1).
+"""F2: POST /tickets/reply-suggestion.
 
-O texto da sugestão é longo e fica em golden/suggestion_<ticket>.json.
+Na v1 e na v2 (tags), resposta síncrona {ticket_id, suggestion}. Na main, o contrato evoluiu
+para streaming SSE (requisito 6): o texto fixado é o mesmo, agora a concatenação dos trechos,
+seguida do evento `end`. O texto é longo e fica em golden/suggestion_<ticket>.json.
 """
 
 import pytest
 
-from helpers import INVALID_TICKET_INPUTS, assert_json, golden, post
+from helpers import INVALID_TICKET_INPUTS, assert_json, golden, post, sse_events
 
 PATH = "/tickets/reply-suggestion"
 
@@ -13,8 +15,13 @@ PATH = "/tickets/reply-suggestion"
 @pytest.mark.parametrize("ticket_id", ["TK-00042", "TK-00021"])
 def test_sugere_resposta(client, ticket_id):
     case = golden(f"suggestion_{ticket_id}.json")
-    response = post(client, PATH, case["request"])
-    assert_json(response, case["status"], case["body"])
+    with client.stream("POST", PATH, json=case["request"]) as response:
+        assert response.status_code == case["status"]
+        assert response.headers["content-type"] == "text/event-stream"
+        *chunks, last = sse_events(response)
+    assert all(event == "message" for event, _ in chunks)
+    assert "".join(data["chunk"] for _, data in chunks) == case["body"]["suggestion"]
+    assert last == ("end", {"ticket_id": case["body"]["ticket_id"]})
 
 
 @pytest.mark.parametrize("body, expected", INVALID_TICKET_INPUTS)

@@ -1,46 +1,108 @@
-# AI Gateway (LiteLLM Proxy): capacidades lógicas -> modelos físicos.
+# AI Gateway (LiteLLM Proxy): capacidades lógicas -> modelos físicos, resiliência e governança.
 #
-# A aplicação só conhece os nomes em `model_name` (capacidades lógicas) e a chave do
-# próprio gateway. As chaves dos providers chegam só a este serviço, por variável de
-# ambiente (os.environ/...).
+# A aplicação só conhece os nomes lógicos (ticket-classification, reply-suggestion,
+# topics-report, order-extraction) e uma chave do próprio gateway. As chaves dos providers
+# chegam só a este serviço, por variável de ambiente (os.environ/...).
 #
-# Trocar o modelo físico de uma capacidade: editar `litellm_params` (model, api_base,
-# api_key) da capacidade e reiniciar só o gateway:
-#   docker compose restart gateway
+# Cadeia de cada capacidade (decisões em docs/adr/):
+#   primário (large) -> fallback técnico (large equivalente, no outro provider)
+#                    -> modelo fraco (mini, no provider do fallback técnico), só onde a
+#                       decisão de produto aceita uma resposta pior
 #
-# v2: cada capacidade usa um modelo `large`, no mesmo provider da v1 (F1 e F4 na
-# OpenAI, F2 e F3 na Anthropic). Os dois `large` são equivalentes; um `mini` muda as
-# saídas fixadas pela suíte de caracterização.
+# | capacidade            | primário                    | fallback técnico            | mini                       |
+# |-----------------------|-----------------------------|-----------------------------|----------------------------|
+# | ticket-classification | openai/gpt-fake-large       | anthropic/claude-fake-large | anthropic/claude-fake-mini |
+# | order-extraction      | openai/gpt-fake-large       | anthropic/claude-fake-large | (não: falha explícita)     |
+# | reply-suggestion      | anthropic/claude-fake-large | openai/gpt-fake-large       | openai/gpt-fake-mini       |
+# | topics-report         | anthropic/claude-fake-large | openai/gpt-fake-large       | openai/gpt-fake-mini       |
+#
+# Trocar o modelo físico de uma capacidade: editar os litellm_params do destino e
+# reiniciar só o gateway (docker compose restart gateway).
+#
+# Preços (US$ por token) iguais aos do provider simulado (provider-fake/README.md), para
+# o gateway calcular custo e os orçamentos estourarem de verdade.
+
+x-openai: &openai
+  api_base: http://provider-fake:8090/openai/v1
+  api_key: os.environ/FAKE_OPENAI_KEY
+  max_retries: 0          # retry só no router (retry_policy), nunca no cliente interno
+x-anthropic: &anthropic
+  api_base: http://provider-fake:8090/anthropic
+  api_key: os.environ/FAKE_ANTHROPIC_KEY
+  max_retries: 0
+x-gpt-large: &gpt-large
+  model: openai/gpt-fake-large
+  input_cost_per_token: 0.0000025
+  output_cost_per_token: 0.00001
+x-gpt-mini: &gpt-mini
+  model: openai/gpt-fake-mini
+  input_cost_per_token: 0.00000015
+  output_cost_per_token: 0.0000006
+x-claude-large: &claude-large
+  model: anthropic/claude-fake-large
+  input_cost_per_token: 0.000003
+  output_cost_per_token: 0.000015
+x-claude-mini: &claude-mini
+  model: anthropic/claude-fake-mini
+  input_cost_per_token: 0.0000008
+  output_cost_per_token: 0.000004
 
 model_list:
-  # F1: classificar ticket
+  # F1: classificar ticket (saída curta; ~1,1 s com large, ~0,4 s com mini)
   - model_name: ticket-classification
-    litellm_params:
-      model: openai/gpt-fake-large
-      api_base: http://provider-fake:8090/openai/v1
-      api_key: os.environ/FAKE_OPENAI_KEY
+    litellm_params: {<<: [*openai, *gpt-large], timeout: 4}
+  - model_name: ticket-classification-fallback
+    litellm_params: {<<: [*anthropic, *claude-large], timeout: 4}
+  - model_name: ticket-classification-mini
+    litellm_params: {<<: [*anthropic, *claude-mini], timeout: 4}
 
-  # F2: sugerir resposta
-  - model_name: reply-suggestion
-    litellm_params:
-      model: anthropic/claude-fake-large
-      api_base: http://provider-fake:8090/anthropic
-      api_key: os.environ/FAKE_ANTHROPIC_KEY
-
-  # F3: relatório de temas
-  - model_name: topics-report
-    litellm_params:
-      model: anthropic/claude-fake-large
-      api_base: http://provider-fake:8090/anthropic
-      api_key: os.environ/FAKE_ANTHROPIC_KEY
-
-  # F4: extrair dados do pedido
+  # F4: extrair dados do pedido (saída curta; ~1,1 s com large). Sem mini.
   - model_name: order-extraction
-    litellm_params:
-      model: openai/gpt-fake-large
-      api_base: http://provider-fake:8090/openai/v1
-      api_key: os.environ/FAKE_OPENAI_KEY
+    litellm_params: {<<: [*openai, *gpt-large], timeout: 4}
+  - model_name: order-extraction-fallback
+    litellm_params: {<<: [*anthropic, *claude-large], timeout: 4}
+
+  # F2: sugerir resposta em streaming (saída longa: ~16 s com large; 1º trecho em ~0,8 s).
+  # stream_timeout limita a espera pelo 1º byte e entre bytes (não a duração do stream):
+  # um primário travado cede ao fallback em ~4 s. timeout vale só para chamadas sem stream.
+  - model_name: reply-suggestion
+    litellm_params: {<<: [*anthropic, *claude-large], timeout: 20, stream_timeout: 4}
+  - model_name: reply-suggestion-fallback
+    litellm_params: {<<: [*openai, *gpt-large], timeout: 20, stream_timeout: 4}
+  - model_name: reply-suggestion-mini
+    litellm_params: {<<: [*openai, *gpt-mini], timeout: 20, stream_timeout: 4}
+
+  # F3: relatório de temas, em segundo plano (lotes de 150 tickets; até ~10 s por lote com large)
+  - model_name: topics-report
+    litellm_params: {<<: [*anthropic, *claude-large], timeout: 15}
+  - model_name: topics-report-fallback
+    litellm_params: {<<: [*openai, *gpt-large], timeout: 15}
+  - model_name: topics-report-mini
+    litellm_params: {<<: [*openai, *gpt-mini], timeout: 15}
+
+router_settings:
+  # Tentativas por destino = 1 + retries do tipo de erro. Falha transitória (5xx, 429)
+  # ganha 1 retry com backoff exponencial (0,5 s × 2^n + jitter; Retry-After respeitado no
+  # 429): no máximo 2 tentativas por destino. Timeout não ganha retry: um provider travado
+  # vai direto para o próximo destino da cadeia (1 tentativa).
+  # Pior caso da F1 (3 destinos), medido em 2026-12-10: 7,7 s com 5xx em todos (6 tentativas)
+  # e 12,1 s com timeout em todos (3 × 4 s), dentro dos 15 s exigidos para resposta síncrona.
+  num_retries: 1
+  retry_policy:
+    InternalServerErrorRetries: 1
+    ServiceUnavailableErrorRetries: 1
+    RateLimitErrorRetries: 1
+    TimeoutErrorRetries: 0
+    BadRequestErrorRetries: 0
+    AuthenticationErrorRetries: 0
+    ContentPolicyViolationErrorRetries: 0
+  fallbacks:
+    - ticket-classification: [ticket-classification-fallback, ticket-classification-mini]
+    - order-extraction: [order-extraction-fallback]
+    - reply-suggestion: [reply-suggestion-fallback, reply-suggestion-mini]
+    - topics-report: [topics-report-fallback, topics-report-mini]
+  # Sem cooldown: cada pedido percorre a cadeia inteira, e o número de tentativas é previsível.
+  disable_cooldowns: true
 
 general_settings:
-  # Chave do próprio gateway. Na v2 é a única chave que a aplicação conhece.
   master_key: os.environ/LITELLM_MASTER_KEY

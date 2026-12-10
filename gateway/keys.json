@@ -1,0 +1,28 @@
+{
+  "_comment": "Chaves virtuais do gateway, criadas na subida por bootstrap_keys.py (sem passo manual). O valor de cada chave vem da variável de ambiente em key_env.",
+  "keys": [
+    {
+      "key_alias": "helpdesk-app",
+      "key_env": "GATEWAY_APP_KEY",
+      "_why": "Única chave da aplicação: só as 4 capacidades lógicas, com teto de gasto mensal e limite de requisições por minuto.",
+      "models": ["ticket-classification", "reply-suggestion", "topics-report", "order-extraction"],
+      "max_budget": 50.0,
+      "budget_duration": "30d",
+      "rpm_limit": 600
+    },
+    {
+      "key_alias": "governance-demo-budget",
+      "key_env": "GOV_BUDGET_KEY",
+      "_why": "Demonstração de orçamento: uma única classificação com large (~US$ 0,00016) já ultrapassa o teto.",
+      "models": ["ticket-classification"],
+      "max_budget": 0.0001
+    },
+    {
+      "key_alias": "governance-demo-rpm",
+      "key_env": "GOV_RPM_KEY",
+      "_why": "Demonstração de limite de requisições: a 3ª requisição no mesmo minuto é recusada.",
+      "models": ["ticket-classification"],
+      "rpm_limit": 2
+    }
+  ]
+}
