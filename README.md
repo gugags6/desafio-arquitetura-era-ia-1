@@ -56,6 +56,46 @@ As escolhas de interpretação da régua (resolução de `from pacote import nom
 
 A suíte chama `POST localhost:8090/admin/reset` no início para garantir o provider simulado em modo normal. As URLs podem ser trocadas com `HELPDESK_URL` e `PROVIDER_URL`. Ela leva ~55 s, porque usa os modelos `large` reais do provider simulado (a F2 sozinha leva ~16 s por chamada). As respostas longas (sugestões e relatório de um dia) ficam em `tests/characterization/golden/`.
 
+## AI Gateway
+
+O serviço `gateway` (LiteLLM Proxy `v1.102.1`, configuração em `gateway/config.yaml`) fica entre a aplicação e os providers. A aplicação pede **capacidades lógicas** com a **chave do próprio gateway** (`LITELLM_MASTER_KEY`, que chega à `app` como `GATEWAY_API_KEY`). As chaves `FAKE_OPENAI_KEY` e `FAKE_ANTHROPIC_KEY` chegam só ao `gateway`. O único componente de `app/` que chama o gateway é `app/helpdesk/llm.py` (`GatewayLLM`), e só o ponto de composição (`app/helpdesk/main.py`) o importa.
+
+| Capacidade lógica | Feature | Modelo físico (v2) |
+|---|---|---|
+| `ticket-classification` | F1 `POST /tickets/classification` | `openai/gpt-fake-large` |
+| `reply-suggestion` | F2 `POST /tickets/reply-suggestion` | `anthropic/claude-fake-large` |
+| `topics-report` | F3 `POST /reports/topics` | `anthropic/claude-fake-large` |
+| `order-extraction` | F4 `POST /tickets/extraction` | `openai/gpt-fake-large` |
+
+Redes do compose: a `app` está só na rede `frontend` (com `edge` e `gateway`). O `provider-fake` está só na `backend` (com o `gateway`). A aplicação não resolve nem alcança o provider diretamente.
+
+## Troca de modelo
+
+1. Em `gateway/config.yaml`, altere os `litellm_params` da capacidade: `model`, e também `api_base` e `api_key` se o provider mudar. Exemplo, F1 para o `large` da Anthropic:
+   ```yaml
+   - model_name: ticket-classification
+     litellm_params:
+       model: anthropic/claude-fake-large
+       api_base: http://provider-fake:8090/anthropic
+       api_key: os.environ/FAKE_ANTHROPIC_KEY
+   ```
+2. Reinicie só o gateway:
+   ```bash
+   docker compose restart gateway
+   ```
+3. Confira a próxima chamada:
+   ```bash
+   curl -s -X POST localhost:8000/tickets/classification -H 'Content-Type: application/json' \
+     -d '{"ticket_id": "TK-00042", "text": "Meu pedido #481516 não chegou e já passou do prazo, urgente"}'
+   curl -s 'localhost:8090/admin/calls?last=1'
+   ```
+
+Verificado em 2026-12-10, com o exemplo acima:
+
+- A chamada seguinte foi registrada como `"provider": "anthropic", "model": "claude-fake-large", "task": "classify"`.
+- O container da `app` manteve o mesmo `StartedAt` (`2026-12-10T18:54:31Z`) e `RestartCount` 0.
+- O reinício do gateway até ficar saudável levou 16,6 s.
+
 ## Diagnóstico da v1
 
 Diagnóstico da aplicação recebida (`app/` idêntico ao commit base `a1aedd7`), exercitada sempre pela borda (`localhost:8000`) e conferida no `/admin/calls` do provider simulado. Executado em 2026-12-10 (Docker Desktop no Windows, `curl` no WSL). Horários de `/admin/calls` em UTC.

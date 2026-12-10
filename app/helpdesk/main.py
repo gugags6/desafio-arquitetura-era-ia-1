@@ -15,10 +15,20 @@ gateway = llm.GatewayLLM(
     max_tokens=config.MAX_OUTPUT_TOKENS,
 )
 
+# Erros de domínio -> HTTP, com os mesmos status e corpos da aplicação original.
+DOMAIN_ERRORS = {
+    classification.InvalidClassification: 502,
+    extraction.InvalidOrderNumber: 502,
+    report.InvalidPeriod: 422,
+}
 
-@app.exception_handler(classification.InvalidClassification)
-def invalid_model_output(request: Request, exc: Exception) -> JSONResponse:
-    return JSONResponse(status_code=502, content={"detail": str(exc)})
+
+def domain_error(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(status_code=DOMAIN_ERRORS[type(exc)], content={"detail": str(exc)})
+
+
+for error in DOMAIN_ERRORS:
+    app.add_exception_handler(error, domain_error)
 
 
 @app.get("/health")
@@ -33,14 +43,14 @@ def classify_ticket(ticket: TicketInput) -> Classification:
 
 @app.post("/tickets/reply-suggestion")
 def suggest_reply(ticket: TicketInput) -> ReplySuggestion:
-    return suggestion.suggest(ticket)
+    return suggestion.suggest(ticket, gateway)
 
 
 @app.post("/tickets/extraction")
 def extract_order_data(ticket: TicketInput) -> OrderData:
-    return extraction.extract(ticket)
+    return extraction.extract(ticket, gateway)
 
 
 @app.post("/reports/topics")
 def topics_report(period: PeriodInput) -> TopicsReport:
-    return report.topics(period)
+    return report.topics(period, gateway)

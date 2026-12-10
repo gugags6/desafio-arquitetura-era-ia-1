@@ -2,6 +2,7 @@ services:
   provider-fake:
     build: ./provider-fake
     env_file: .env
+    networks: [backend]
     ports:
       - "8090:8090"
 
@@ -11,6 +12,7 @@ services:
       - "8000:80"
     volumes:
       - ./edge/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    networks: [frontend]
     depends_on:
       app:
         condition: service_healthy
@@ -24,6 +26,7 @@ services:
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
     volumes:
       - ./gateway/config.yaml:/app/config.yaml:ro
+    networks: [frontend, backend]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness')"]
       interval: 3s
@@ -35,13 +38,14 @@ services:
 
   app:
     build: ./app
-    # Piloto: só a F1 usa o gateway; as outras features ainda precisam das chaves dos providers.
-    env_file: .env
+    # Sem env_file: o .env tem as chaves dos providers, que só o gateway recebe.
     environment:
       GATEWAY_URL: http://gateway:4000
       GATEWAY_API_KEY: ${LITELLM_MASTER_KEY}
     volumes:
       - ./data:/data:ro
+    # A app não alcança o provider-fake: só a rede do gateway e da borda.
+    networks: [frontend]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health')"]
       interval: 2s
@@ -50,3 +54,9 @@ services:
     depends_on:
       gateway:
         condition: service_healthy
+
+networks:
+  # borda, aplicação e gateway
+  frontend:
+  # gateway e providers: a aplicação não está nesta rede
+  backend:

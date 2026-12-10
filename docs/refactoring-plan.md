@@ -1,6 +1,6 @@
 # Plano de refatoração: da v1 acoplada à v2 atrás do gateway
 
-- Status: piloto executado em 2026-12-10; escala para as outras features em seguida
+- Status: executado até a v2 (piloto, escala e limpeza concluídos em 2026-12-10; ver as seções finais)
 - Ponto de partida: tag `v1-coupled` (`app/` idêntico ao commit base `a1aedd7`)
 - Destino desta etapa: tag `v2-decoupled`
 - Juízes: a suíte `tests/characterization/` (comportamento) e `metrics/measure.py` (estrutura)
@@ -271,10 +271,41 @@ Verificações do piloto:
 
 A medição bateu com a projeção em todos os componentes, então a escala seguiu a ordem planejada.
 
+### Depois da escala (v2)
+
+| component | ca | ce | i | a | d |
+|---|---|---|---|---|---|
+| classification, extraction, suggestion | 1 | 2 | 0.67 | 0.00 | 0.33 |
+| config | 3 | 0 | 0.00 | 0.00 | 1.00 |
+| llm | 1 | 1 | 0.50 | 0.00 | 0.50 |
+| main | 0 | 7 | 1.00 | 0.00 | 0.00 |
+| ports | 5 | 0 | 0.00 | 1.00 | 0.00 |
+| report | 1 | 4 | 0.80 | 0.00 | 0.20 |
+| schemas | 5 | 0 | 0.00 | 0.00 | 1.00 |
+| tickets | 1 | 1 | 0.50 | 0.00 | 0.50 |
+
+Igual à projeção do item 7. `llm` saiu da zona de dor (D de 0,80 para 0,50), com `Ca = 1` (só `main`). Restam na zona apenas `schemas` e `config`, os dois candidatos a "estável por natureza".
+
 ## Revisões do plano
 
-1. **Decisão sobre `config` adiada para o ADR da métrica.** O plano dizia "resolver no piloto", mas o piloto não trouxe informação nova sobre isso. A decisão fica para o ADR da métrica, com o conteúdo final de `config` (depois da limpeza) à vista.
+1. **Rede separada entre a aplicação e o provider (acréscimo).** O plano previa provar "toda chamada passa pelo gateway" só pela ausência de chaves e pelo `/admin/calls`. Mas o `/admin/calls` não registra a origem da chamada, então ele mostra *o que* chegou ao provider, não *por onde*. Revisão: o `compose.yaml` passou a ter duas redes, `frontend` (edge, app, gateway) e `backend` (gateway, provider-fake). A `app` deixou de resolver o nome `provider-fake` (`gaierror`), e a garantia passou de convenção a topologia. Não é um serviço novo.
+2. **Decisão sobre `config` adiada para o ADR da métrica.** O plano dizia "resolver no piloto", mas o piloto não trouxe informação nova sobre isso. A limpeza deixou `config` só com o endereço e a chave do gateway (lidos do ambiente), o timeout e os parâmetros dos tickets; a decisão entre declará-lo estável por natureza ou incorporá-lo ao `main` fica para o ADR da métrica, com esse conteúdo final à vista.
+3. **Tradução de erros num mapa único.** Em vez de um handler por exceção, o `main` tem um mapa `exceção de domínio → status` e um único handler que devolve `{"detail": str(exc)}`. É o mesmo corpo que o `HTTPException` produzia.
 
 ## Handoff para o agente de IA
 
-> Registro completo ao fim da escala. Até aqui: o agente (Claude Code, modelo Claude Opus 5.5) recebeu este plano, as restrições do desafio, a suíte de caracterização como portão e as projeções da métrica. O piloto foi aceito porque a suíte passou sem edição (30/30), o tráfego da F1 foi conferido no log do gateway (5 requisições = 5 classificações) e a medição bateu com a projeção.
+- **Agente:** Claude Code (modelo Claude Opus 5.5), na mesma sessão em que o diagnóstico, a suíte e a métrica foram construídos.
+- **O que foi entregue ao agente:**
+  - este plano;
+  - as restrições do desafio (não alterar `provider-fake/`, `edge/`, `data/`; manter `large`; nada de modelo físico ou chave de provider em `app/`);
+  - a suíte de caracterização como portão;
+  - o script de métrica, com as projeções do piloto e da v2 calculadas antes de mexer no código;
+  - a exigência de demonstrar pelo `/admin/calls` que as chamadas chegam ao provider só pelo gateway.
+- **Como a suíte foi usada:**
+  - rodada contra a v1 restaurada antes da tag `v1-coupled`;
+  - rodada depois do piloto e depois da escala, sempre sem edição (30/30 nas três vezes);
+  - teste verde só foi aceito com tráfego conferido: contagem de requisições da `app` no log do gateway igual ao número de chamadas no `/admin/calls` (13 = 13 na v2).
+- **Como a métrica foi usada:** a medição real do piloto e a da v2 foram comparadas componente a componente com as projeções. Ambas bateram. Uma divergência teria levado à revisão do plano antes de seguir.
+- **Correções feitas durante o trabalho:**
+  - A primeira contagem no log do gateway deu zero, porque o filtro procurava `/v1/chat/completions` e o SDK chama `/chat/completions`. Foi tratada como erro de verificação, não como sucesso, e refeita.
+  - Um `docker compose up --build` logo depois de um `git checkout` reaproveitou a imagem antiga. Desde então, toda reconstrução é seguida de uma conferência do arquivo dentro do container.
