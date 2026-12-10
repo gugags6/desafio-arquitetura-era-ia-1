@@ -1,15 +1,21 @@
-from fastapi import HTTPException
+import json
 
-from . import config, llm
+from .ports import LLMGateway
 from .schemas import Classification, TicketInput
+
+CAPABILITY = "ticket-classification"
 
 CATEGORIES = {"delivery", "payment", "exchange_return", "product_defect", "other"}
 PRIORITIES = {"low", "medium", "high"}
 
 
-def classify(ticket: TicketInput) -> Classification:
-    text = llm.call_openai(config.CLASSIFICATION_MODEL, "classify", ticket.text)
-    data = llm.parse_json(text)
+class InvalidClassification(Exception):
+    """O modelo devolveu categoria ou prioridade fora dos valores permitidos."""
+
+
+def classify(ticket: TicketInput, gateway: LLMGateway) -> Classification:
+    text = gateway.complete(CAPABILITY, f"TASK: classify\n{ticket.text}")
+    data = json.loads(text)
     if data.get("category") not in CATEGORIES or data.get("priority") not in PRIORITIES:
-        raise HTTPException(status_code=502, detail="Classificação fora dos valores permitidos")
+        raise InvalidClassification("Classificação fora dos valores permitidos")
     return Classification(ticket_id=ticket.ticket_id, **data)

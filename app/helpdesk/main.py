@@ -1,10 +1,24 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
-from . import classification, extraction, report, suggestion
+from . import classification, config, extraction, llm, report, suggestion
 from .schemas import (Classification, OrderData, PeriodInput, ReplySuggestion, TicketInput,
                       TopicsReport)
 
 app = FastAPI(title="Helpdesk")
+
+# Ponto de composição: o único lugar que conhece o adaptador concreto do gateway.
+gateway = llm.GatewayLLM(
+    base_url=config.GATEWAY_URL,
+    api_key=config.GATEWAY_API_KEY,
+    timeout=config.GATEWAY_TIMEOUT_SECONDS,
+    max_tokens=config.MAX_OUTPUT_TOKENS,
+)
+
+
+@app.exception_handler(classification.InvalidClassification)
+def invalid_model_output(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(status_code=502, content={"detail": str(exc)})
 
 
 @app.get("/health")
@@ -14,7 +28,7 @@ def health():
 
 @app.post("/tickets/classification")
 def classify_ticket(ticket: TicketInput) -> Classification:
-    return classification.classify(ticket)
+    return classification.classify(ticket, gateway)
 
 
 @app.post("/tickets/reply-suggestion")

@@ -1,6 +1,6 @@
 # Plano de refatoração: da v1 acoplada à v2 atrás do gateway
 
-- Status: proposto (antes do piloto)
+- Status: piloto executado em 2026-12-10; escala para as outras features em seguida
 - Ponto de partida: tag `v1-coupled` (`app/` idêntico ao commit base `a1aedd7`)
 - Destino desta etapa: tag `v2-decoupled`
 - Juízes: a suíte `tests/characterization/` (comportamento) e `metrics/measure.py` (estrutura)
@@ -251,12 +251,30 @@ Ordem depois do piloto: `extraction` (mesmo provider e formato da F1), `suggesti
 
 ## Piloto: medição antes e depois
 
-> A preencher com a medição real depois da execução do piloto.
+Executado em 2026-12-10 em `classification`, com o escopo do item 8: serviço `gateway` (LiteLLM `v1.102.1`) com as quatro capacidades definidas, `ports.LLMGateway`, `llm.GatewayLLM` convivendo com `call_openai`/`call_anthropic`, `classification` recebendo o gateway pelo `main`, e `InvalidClassification` no lugar de `HTTPException`.
+
+| component | antes (v1) ca,ce,i,a,d | depois do piloto ca,ce,i,a,d | projeção do piloto |
+|---|---|---|---|
+| classification | 1,3,0.75,0.00,0.25 | 1,2,0.67,0.00,0.33 | igual |
+| llm | 4,1,0.20,0.00,0.80 | 4,2,0.33,0.00,0.67 (zona de dor) | igual |
+| config | 6,0,0.00,0.00,1.00 | 6,0,0.00,0.00,1.00 | igual |
+| ports | (não existia) | 2,0,0.00,1.00,0.00 | igual |
+| main | 0,5,1.00,0.00,0.00 | 0,7,1.00,0.00,0.00 | igual |
+| extraction, suggestion, report, schemas, tickets | sem mudança | sem mudança | igual |
+
+Verificações do piloto:
+
+- Suíte de caracterização: 30/30, sem editar a suíte.
+- Gateway: 5 requisições `POST /chat/completions` vindas da `app` no log do LiteLLM, exatamente as 5 classificações da suíte. As outras 8 chamadas da suíte (extract, suggest, topics) ainda foram direto ao provider, como previsto.
+- `/admin/calls`: as 5 chamadas `classify` chegaram em `openai` / `gpt-fake-large`, com a mesma saída da v1.
+- Cada capacidade testada direto no gateway antes do piloto: mesma saída da v1, e uma chave de provider usada no gateway foi recusada (`400`).
+
+A medição bateu com a projeção em todos os componentes, então a escala seguiu a ordem planejada.
 
 ## Revisões do plano
 
-> A preencher. Cada revisão registra o que mudou em relação a este plano, e por quê, com base no que o piloto ou a medição mostrou.
+1. **Decisão sobre `config` adiada para o ADR da métrica.** O plano dizia "resolver no piloto", mas o piloto não trouxe informação nova sobre isso. A decisão fica para o ADR da métrica, com o conteúdo final de `config` (depois da limpeza) à vista.
 
 ## Handoff para o agente de IA
 
-> A preencher durante a refatoração: o que foi entregue ao agente (contexto, restrições, plano, comandos de verificação), como a suíte de caracterização e a métrica foram usadas para aceitar ou rejeitar o que ele produziu, e quais propostas foram rejeitadas e por quê.
+> Registro completo ao fim da escala. Até aqui: o agente (Claude Code, modelo Claude Opus 5.5) recebeu este plano, as restrições do desafio, a suíte de caracterização como portão e as projeções da métrica. O piloto foi aceito porque a suíte passou sem edição (30/30), o tráfego da F1 foi conferido no log do gateway (5 requisições = 5 classificações) e a medição bateu com a projeção.

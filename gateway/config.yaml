@@ -1,0 +1,46 @@
+# AI Gateway (LiteLLM Proxy): capacidades lógicas -> modelos físicos.
+#
+# A aplicação só conhece os nomes em `model_name` (capacidades lógicas) e a chave do
+# próprio gateway. As chaves dos providers chegam só a este serviço, por variável de
+# ambiente (os.environ/...).
+#
+# Trocar o modelo físico de uma capacidade: editar `litellm_params` (model, api_base,
+# api_key) da capacidade e reiniciar só o gateway:
+#   docker compose restart gateway
+#
+# v2: cada capacidade usa um modelo `large`, no mesmo provider da v1 (F1 e F4 na
+# OpenAI, F2 e F3 na Anthropic). Os dois `large` são equivalentes; um `mini` muda as
+# saídas fixadas pela suíte de caracterização.
+
+model_list:
+  # F1: classificar ticket
+  - model_name: ticket-classification
+    litellm_params:
+      model: openai/gpt-fake-large
+      api_base: http://provider-fake:8090/openai/v1
+      api_key: os.environ/FAKE_OPENAI_KEY
+
+  # F2: sugerir resposta
+  - model_name: reply-suggestion
+    litellm_params:
+      model: anthropic/claude-fake-large
+      api_base: http://provider-fake:8090/anthropic
+      api_key: os.environ/FAKE_ANTHROPIC_KEY
+
+  # F3: relatório de temas
+  - model_name: topics-report
+    litellm_params:
+      model: anthropic/claude-fake-large
+      api_base: http://provider-fake:8090/anthropic
+      api_key: os.environ/FAKE_ANTHROPIC_KEY
+
+  # F4: extrair dados do pedido
+  - model_name: order-extraction
+    litellm_params:
+      model: openai/gpt-fake-large
+      api_base: http://provider-fake:8090/openai/v1
+      api_key: os.environ/FAKE_OPENAI_KEY
+
+general_settings:
+  # Chave do próprio gateway. Na v2 é a única chave que a aplicação conhece.
+  master_key: os.environ/LITELLM_MASTER_KEY
