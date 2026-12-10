@@ -154,26 +154,28 @@ graph LR
 
 ## 7. Critérios mensuráveis de conclusão (tag `v2-decoupled`)
 
+Status: todos cumpridos e verificados na tag `v2-decoupled`, com a evidência ao lado de cada item.
+
 Comportamento:
 
-- [ ] `python -m pytest tests/characterization` passa, 30/30, contra a aplicação no compose.
-- [ ] `git diff v1-coupled -- tests/characterization/` não mostra diferença.
-- [ ] Rotas, status e corpos iguais, incluindo os 422 (com o `detail` textual de período inválido).
-- [ ] Os 502 de saída inválida da F1 e da F4 preservados no código, com o mesmo status e `detail`. A suíte não consegue exercitá-los, porque o provider simulado nunca devolve saída fora do contrato; a verificação é por revisão do diff.
+- [x] `python -m pytest tests/characterization` passa, 30/30, contra a aplicação no compose. *(30/30 depois do piloto, em cada passo da escala e na tag.)*
+- [x] `git diff v1-coupled -- tests/characterization/` não mostra diferença. *(`git diff v1-coupled v2-decoupled -- tests/characterization/` vazio.)*
+- [x] Rotas, status e corpos iguais, incluindo os 422 (com o `detail` textual de período inválido). *(Fixados pela suíte, que passa sem alteração.)*
+- [x] Os 502 de saída inválida da F1 e da F4 preservados no código, com o mesmo status e `detail`. A suíte não consegue exercitá-los, porque o provider simulado nunca devolve saída fora do contrato; a verificação é por revisão do diff. *(Revisão do diff: `HTTPException(502, "Classificação fora dos valores permitidos")` e `HTTPException(502, "Número de pedido em formato inválido")` da v1 viraram `InvalidClassification` e `InvalidOrderNumber` com as mesmas mensagens, mapeadas para 502 em `main.py` com o corpo `{"detail": ...}`.)*
 
 Gateway e acoplamento concreto:
 
-- [ ] `grep -rE "gpt-fake|claude-fake" app/` vazio.
-- [ ] `grep -rE "FAKE_OPENAI_KEY|FAKE_ANTHROPIC_KEY|sk-fake-openai|sk-ant-fake" app/` vazio; `docker compose exec app env` sem as chaves; o serviço `app` em `docker compose config` sem `env_file` com as chaves.
-- [ ] Em `/admin/calls`, depois da suíte, cada tarefa chega ao modelo `large` esperado, e não há chamada ao provider vinda de outro lugar que não o gateway.
-- [ ] Trocar o modelo de uma capacidade em `gateway/` e reiniciar só o `gateway` muda o modelo registrado na chamada seguinte, sem reiniciar a `app`.
+- [x] `grep -rE "gpt-fake|claude-fake" app/` vazio. *(Também com `git grep` na tag.)*
+- [x] `grep -rE "FAKE_OPENAI_KEY|FAKE_ANTHROPIC_KEY|sk-fake-openai|sk-ant-fake" app/` vazio; `docker compose exec app env` sem as chaves; o serviço `app` em `docker compose config` sem `env_file` com as chaves. *(O ambiente da `app` só tem `GATEWAY_URL` e `GATEWAY_API_KEY`.)*
+- [x] Em `/admin/calls`, depois da suíte, cada tarefa chega ao modelo `large` esperado, e não há chamada ao provider vinda de outro lugar que não o gateway. *(13 chamadas, todas `large`; 13 requisições da `app` no log do gateway; a `app` fora da rede do provider.)*
+- [x] Trocar o modelo de uma capacidade em `gateway/` e reiniciar só o `gateway` muda o modelo registrado na chamada seguinte, sem reiniciar a `app`. *(F1 para `claude-fake-large`: chamada seguinte com o modelo novo; `StartedAt` da `app` inalterado e `RestartCount` 0.)*
 
 Estrutura (medida com `python metrics/measure.py app/helpdesk --name v2-decoupled`):
 
-- [ ] `llm` fora da zona de dor e com `Ca = 1` (só `main` o importa).
-- [ ] Nenhuma feature importa `llm` nem lê modelo físico; as features dependem de `ports` e `schemas` (e `report` também de `tickets` e `config`).
-- [ ] Nenhum componente na zona de dor (A < 0,5, I < 0,5 e D ≥ 0,5) além dos declarados estáveis por natureza no ADR da métrica, com justificativa. Candidatos: `schemas` e, conforme o ponto de decisão do item 3, `config`.
-- [ ] `ports` com `A = 1` (só abstrações) e consumido por todas as features.
+- [x] `llm` fora da zona de dor e com `Ca = 1` (só `main` o importa). *(`llm`: 1, 1, 0.50, 0.00, 0.50 em `metrics/results/v2-decoupled.csv`.)*
+- [x] Nenhuma feature importa `llm` nem lê modelo físico; as features dependem de `ports` e `schemas` (e `report` também de `tickets` e `config`).
+- [x] Nenhum componente na zona de dor (A < 0,5, I < 0,5 e D ≥ 0,5) além dos declarados estáveis por natureza no ADR da métrica, com justificativa. Candidatos: `schemas` e, conforme o ponto de decisão do item 3, `config`. *(Só `schemas` e `config`, declarados no [ADR 0008](adr/0008-leitura-da-metrica.md).)*
+- [x] `ports` com `A = 1` (só abstrações) e consumido por todas as features. *(Na `v2-decoupled`: 5, 0, 0.00, 1.00, 0.00. Nota: na `main`, `GatewayError` entrou no port e `ports` passou a A = 0,50, D = 0,50, fora da zona mas no limite, como previsto na leitura crítica abaixo; ver [ADR 0008](adr/0008-leitura-da-metrica.md).)*
 
 **Projeção** feita à mão a partir dos imports planejados (não é medição; serve de hipótese a confirmar):
 
