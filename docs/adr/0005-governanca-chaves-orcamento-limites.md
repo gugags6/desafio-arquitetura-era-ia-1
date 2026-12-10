@@ -80,4 +80,4 @@ Negativas:
   - a chave da app recebe `403` para `ticket-classification-mini`;
   - uma chave de provider (`sk-fake-openai-0001`) recebe `401` no gateway;
   - as 3 chaves existem com os limites de `gateway/keys.json`.
-- Log do gateway nos reinícios: `[bootstrap] chave atualizada: helpdesk-app`, `... governance-demo-budget` e `... governance-demo-rpm` (numa base vazia, o mesmo script registra `chave criada`).
+- Log do gateway na primeira subida, com o banco vazio (verificação em clone limpo de `079c0af`, 2026-12-10): `[bootstrap] chave criada: helpdesk-app`, `[bootstrap] chave criada: governance-demo-budget` e `[bootstrap] chave criada: governance-demo-rpm`, sem passo manual. Nos reinícios, com as chaves já no banco: `[bootstrap] chave atualizada: ...` para as mesmas três.
