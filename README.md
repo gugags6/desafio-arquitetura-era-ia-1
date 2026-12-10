@@ -1,4 +1,307 @@
-# Da integração frágil à arquitetura resiliente: IA em produção num helpdesk
+# Helpdesk com IA: da integração frágil à arquitetura resiliente
+
+> README em construção. As seções da entrega são adicionadas aqui; o enunciado original segue abaixo, em "Enunciado do desafio (original)", até ser substituído.
+
+## Como rodar
+
+Subida (pré-requisito: Docker Desktop ativo):
+
+```bash
+cp .env.example .env
+docker compose up -d --build --wait
+curl -s localhost:8000/health
+```
+
+### Testes de caracterização
+
+Fixam o comportamento observado da aplicação recebida (tag `v1-coupled`): as 4 features exercitadas pela borda (`localhost:8000`), com o corpo inteiro das respostas (campos e valores) e casos de entrada inválida por feature. Precisam do compose no ar e de Python 3.10+.
+
+Instalação das dependências, uma vez:
+
+```bash
+pip install -r tests/characterization/requirements.txt
+```
+
+Execução da suíte inteira (comando único):
+
+```bash
+python -m pytest tests/characterization
+```
+
+### Métrica de acoplamento
+
+`metrics/measure.py` mede, por análise estática (`ast`, sem importar os módulos), Ca, Ce, I, A e D de cada componente de uma pasta `app/helpdesk/` qualquer, seguindo a régua do requisito 3. Usa só a biblioteca padrão (Python 3.10+). Grava `metrics/results/<nome>.csv` (cabeçalho `component,ca,ce,i,a,d`) e `metrics/results/<nome>.svg` (gráfico A × I com a Main Sequence e as zonas de dor e de inutilidade).
+
+```bash
+python metrics/measure.py app/helpdesk --name main
+```
+
+Para medir uma tag, rode o script da branch atual sobre um checkout dela:
+
+```bash
+git worktree add ../v1 v1-coupled
+python metrics/measure.py ../v1/app/helpdesk --name v1-coupled
+git worktree remove ../v1
+```
+
+Testes do próprio script (régua aplicada a pacotes sintéticos e conferência da v1 com o cálculo manual):
+
+```bash
+python -m pytest metrics/tests
+```
+
+As escolhas de interpretação da régua (resolução de `from pacote import nome`, herança direta de `Protocol`/`ABC`, arredondamento meio-para-cima sobre frações exatas) estão documentadas no topo de `metrics/measure.py`.
+
+### Observações da suíte de caracterização
+
+A suíte chama `POST localhost:8090/admin/reset` no início para garantir o provider simulado em modo normal. As URLs podem ser trocadas com `HELPDESK_URL` e `PROVIDER_URL`. Ela leva ~55 s, porque usa os modelos `large` reais do provider simulado (a F2 sozinha leva ~16 s por chamada). As respostas longas (sugestões e relatório de um dia) ficam em `tests/characterization/golden/`.
+
+## Diagnóstico da v1
+
+Diagnóstico da aplicação recebida (`app/` idêntico ao commit base `a1aedd7`), exercitada sempre pela borda (`localhost:8000`) e conferida no `/admin/calls` do provider simulado. Executado em 2026-12-10 (Docker Desktop no Windows, `curl` no WSL). Horários de `/admin/calls` em UTC.
+
+Convenções dos comandos: `curl` em bash (WSL ou Git Bash); no PowerShell, use `curl.exe` e troque as aspas simples do corpo JSON por `\"`. Antes de cada cenário, `curl -s -X POST localhost:8090/admin/reset` limpa os modos de falha e o registro de chamadas.
+
+Padrões dos SDKs na imagem da `app`, que valem porque `app/helpdesk/llm.py:8-9` não configura timeout nem retries:
+
+```
+$ docker compose exec app python -c "import openai, anthropic; print(openai.__version__, openai.DEFAULT_TIMEOUT, openai.DEFAULT_MAX_RETRIES); print(anthropic.__version__, anthropic.DEFAULT_TIMEOUT, anthropic.DEFAULT_MAX_RETRIES)"
+3.19.0 Timeout(connect=5.0, read=600, write=600, pool=600) 2
+1.8.0 Timeout(connect=5.0, read=600, write=600, pool=600) 2
+```
+
+Ou seja: até 600 s de espera por leitura e 2 retries (3 tentativas) por chamada, contra 30 s de paciência da borda.
+
+### Dor 1: o relatório mensal de temas nunca termina
+
+**Problema identificado.** A F3 processa os 5.000 tickets do mês em 34 lotes de 150, chamando o modelo **um lote depois do outro, dentro da requisição HTTP síncrona**. A borda encerra a requisição quando passa 30 s sem receber byte do upstream. A aplicação não percebe que o cliente desistiu e continua chamando o provider.
+
+**Comando utilizado.**
+
+```bash
+curl -s -X POST localhost:8090/admin/reset
+curl -s -w '\nF3 status=%{http_code} tempo=%{time_total}s\n' \
+  -X POST localhost:8000/reports/topics -H 'Content-Type: application/json' \
+  -d '{"start": "2026-08-01", "end": "2026-08-31"}'
+# logo após o 504 e, depois, a cada 30 s até a última chamada terminar:
+curl -s 'localhost:8090/admin/calls?last=100'
+```
+
+**Resultado observado.** A borda devolveu a página HTML `504 Gateway Time-out` do nginx. O relatório não chegou ao cliente. A aplicação continuou processando os lotes por mais ~5 minutos depois do 504.
+
+**Status HTTP.** `504` (borda).
+
+**Tempo medido.** `30.03 s` até o 504. As chamadas `topics` ao provider foram de 18:05:09 (início da 1ª) a ~18:10:41 (fim da 34ª, iniciada às 18:10:32 e com `duration_ms` 8.677), ou seja, ~5 min 32 s de trabalho para uma requisição já encerrada aos 30 s.
+
+**Evidências do `/admin/calls`.** Contagem de chamadas `task=topics` (todas `anthropic` / `claude-fake-large`, `stream: false`):
+
+| Momento (UTC) | Chamadas `topics` | Em andamento (`duration_ms: null`) |
+|---|---|---|
+| 18:05:39 (logo após o 504) | 4 | 1 |
+| 18:06:39 | 10 | 1 |
+| 18:08:09 | 19 | 1 |
+| 18:09:39 | 28 | 1 |
+| 18:10:40 | 34 | 1 |
+| 18:11:10 | 34 | 0 |
+
+Primeira e última chamada registradas:
+
+```json
+{"ts": "2026-12-10T18:05:09.532+00:00", "provider": "anthropic", "model": "claude-fake-large", "task": "topics", "stream": false, "status": 200, "input_tokens": 6711, "output_tokens": 361, "duration_ms": 9827}
+{"ts": "2026-12-10T18:10:32.276+00:00", "provider": "anthropic", "model": "claude-fake-large", "task": "topics", "stream": false, "status": 200, "input_tokens": 2225, "output_tokens": 315, "duration_ms": 8677}
+```
+
+Soma das 34 chamadas: 222.114 tokens de entrada e 12.162 de saída. Só 4 das 34 começaram antes do 504; as outras 30 foram pagas depois que o cliente já tinha recebido o erro.
+
+**Arquivo e trecho responsável.**
+
+- `app/helpdesk/report.py:15-18`: laço sequencial sobre os lotes, com uma chamada bloqueante `llm.call_anthropic(config.REPORT_MODEL, "topics", content)` por lote.
+- `app/helpdesk/config.py:18`: `TICKETS_PER_CALL = 150` (o 1º lote do mês registrou 6.711 tokens de entrada, perto da janela de 8.000 do modelo; o lote não pode crescer).
+- `app/helpdesk/main.py:30-32`: rota `def` síncrona, que devolve o relatório no corpo da resposta.
+- `edge/nginx.conf:21`: `proxy_read_timeout 30s` (fora do nosso controle; não pode ser alterado).
+
+**Consequência arquitetural.** O trabalho de minutos está preso ao ciclo de vida de uma requisição HTTP que a borda mata aos 30 s. O modo de execução síncrono é incompatível com a carga da F3, e não há estado nem identificador de tarefa para entregar o resultado depois. Desistir não é cancelar: os tokens continuam sendo gastos para uma resposta que ninguém vai receber.
+
+### Dor 2: a sugestão de resposta deixa o atendente olhando uma tela parada
+
+**Problema identificado.** A F2 gera uma saída longa e só devolve a resposta quando o texto está completo. O atendente não vê nenhum trecho até o fim da geração.
+
+**Comando utilizado.**
+
+```bash
+curl -s -X POST localhost:8090/admin/reset
+curl -s -N -w '\nstatus=%{http_code} primeiro_byte=%{time_starttransfer}s total=%{time_total}s\n' \
+  -X POST localhost:8000/tickets/reply-suggestion -H 'Content-Type: application/json' \
+  -d '{"ticket_id": "TK-00042", "text": "Meu pedido #481516 não chegou e já passou do prazo, urgente"}'
+curl -s 'localhost:8090/admin/calls?last=5'
+```
+
+**Resultado observado.** O JSON `{"ticket_id": "TK-00042", "suggestion": "..."}` chegou inteiro, de uma vez. O primeiro byte e o fim da resposta chegaram praticamente no mesmo instante: nada é exibido durante ~16 s.
+
+**Status HTTP.** `200`.
+
+**Tempo medido.** `primeiro_byte=15.976916s total=15.976983s`.
+
+**Evidências do `/admin/calls`.**
+
+```json
+{"ts": "2026-12-10T17:59:01.948+00:00", "provider": "anthropic", "model": "claude-fake-large", "task": "suggest", "stream": false, "status": 200, "input_tokens": 19, "output_tokens": 606, "duration_ms": 15951}
+```
+
+`stream: false` e 606 tokens de saída a 40 tokens/s explicam os ~16 s. Para comparação, na mesma rodada, F1 e F4 levaram `1.12 s` e `1.08 s` pela borda.
+
+**Arquivo e trecho responsável.**
+
+- `app/helpdesk/llm.py:20-26`: `anthropic_client.messages.create(...)` sem streaming; devolve `response.content[0].text` só no fim.
+- `app/helpdesk/suggestion.py:6`: a feature espera o texto inteiro.
+- `app/helpdesk/main.py:20-22`: rota síncrona com o resultado no corpo JSON.
+
+**Consequência arquitetural.** A espera percebida é igual ao tempo total de geração. A feature é consumível aos poucos (o atendente começa a ler assim que o texto aparece), mas o contrato síncrono impede isso. Os ~16 s também ficam acima do limite de 15 s para resposta síncrona, e a chamada não tem timeout próprio (vale o de 600 s do SDK).
+
+### Dor 3: com um provider fora do ar ou travado, parte do helpdesk para
+
+**Problema identificado.** Cada feature está amarrada a um único provider (F1 e F4 na OpenAI, F2 e F3 na Anthropic), sem fallback e sem timeout próprio. Quando um provider falha, as features dele falham, mesmo com o outro provider saudável. Quando ele trava, a requisição fica presa até a borda devolver `504`, e a aplicação continua esperando e repetindo a chamada por minutos.
+
+**Comando utilizado.**
+
+```bash
+# (a) provider fora do ar
+curl -s -X POST localhost:8090/admin/reset
+curl -s -X POST localhost:8090/admin/failures -H 'Content-Type: application/json' \
+  -d '{"provider": "anthropic", "mode": "error_500"}'
+curl -s -w '\nstatus=%{http_code} tempo=%{time_total}s\n' -X POST localhost:8000/tickets/reply-suggestion \
+  -H 'Content-Type: application/json' -d '{"ticket_id": "TK-00042", "text": "Meu pedido #481516 não chegou"}'
+curl -s -w '\nstatus=%{http_code} tempo=%{time_total}s\n' -X POST localhost:8000/tickets/classification \
+  -H 'Content-Type: application/json' -d '{"ticket_id": "TK-00042", "text": "Meu pedido #481516 não chegou"}'
+curl -s 'localhost:8090/admin/calls?last=10'
+
+# (b) provider travado: F2 em segundo plano e, 3 s depois, F1
+curl -s -X POST localhost:8090/admin/reset
+curl -s -X POST localhost:8090/admin/failures -H 'Content-Type: application/json' \
+  -d '{"provider": "anthropic", "mode": "timeout"}'
+curl -s -w '\nF2 status=%{http_code} tempo=%{time_total}s\n' -X POST localhost:8000/tickets/reply-suggestion \
+  -H 'Content-Type: application/json' -d '{"ticket_id": "TK-00042", "text": "Meu pedido #481516 não chegou"}' &
+sleep 3
+curl -s -w '\nF1 status=%{http_code} tempo=%{time_total}s\n' -X POST localhost:8000/tickets/classification \
+  -H 'Content-Type: application/json' -d '{"ticket_id": "TK-00042", "text": "Meu pedido #481516 não chegou"}'
+wait
+curl -s 'localhost:8090/admin/calls?last=10'   # logo após o 504
+sleep 290
+curl -s 'localhost:8090/admin/calls?last=10'   # ~5 min depois
+```
+
+**Resultado observado.**
+
+- (a) F2: corpo `Internal Server Error`, sem fallback. O log da `app` mostra `anthropic.InternalServerError: Error code: 500`. F1, no mesmo instante: `{"ticket_id":"TK-00042","category":"delivery","priority":"medium"}`. A metade do helpdesk que depende da Anthropic parou; a outra seguiu.
+- (b) F2: página HTML `504 Gateway Time-out` do nginx. F1, durante a trava: `200` normal. Depois do 504, a aplicação continuou esperando o provider e, ao fim dos 300 s da primeira tentativa, **disparou um retry** da mesma chamada.
+
+**Status HTTP.** (a) F2 `500`, F1 `200`. (b) F2 `504` (borda), F1 `200`.
+
+**Tempo medido.** (a) F2 `1.39 s`, F1 `1.11 s`. (b) F2 `30.03 s`, F1 `1.12 s`.
+
+**Evidências do `/admin/calls`.**
+
+(a) Três tentativas da F2 na Anthropic (1 chamada + 2 retries do SDK) e nenhuma chamada a outro provider:
+
+```json
+{"ts": "2026-12-10T17:59:25.269+00:00", "provider": "openai",    "model": "gpt-fake-large",    "task": "classify", "status": 200, "duration_ms": 1102}
+{"ts": "2026-12-10T17:59:25.256+00:00", "provider": "anthropic", "model": "claude-fake-large", "task": "suggest",  "status": 500, "duration_ms": 0}
+{"ts": "2026-12-10T17:59:24.313+00:00", "provider": "anthropic", "model": "claude-fake-large", "task": "suggest",  "status": 500, "duration_ms": 0}
+{"ts": "2026-12-10T17:59:23.877+00:00", "provider": "anthropic", "model": "claude-fake-large", "task": "suggest",  "status": 500, "duration_ms": 0}
+```
+
+(b) Logo após o 504 (18:00:19), a chamada da F2 seguia aberta no provider:
+
+```json
+{"ts": "2026-12-10T17:59:49.266+00:00", "provider": "anthropic", "model": "claude-fake-large", "task": "suggest", "stream": false, "status": 504, "duration_ms": null}
+```
+
+~5 min depois (18:05:09), a primeira tentativa tinha terminado após 300 s e o SDK já tinha aberto uma **segunda**, de novo presa:
+
+```json
+{"ts": "2026-12-10T18:04:49.725+00:00", "provider": "anthropic", "model": "claude-fake-large", "task": "suggest", "stream": false, "status": 504, "duration_ms": null}
+{"ts": "2026-12-10T17:59:49.266+00:00", "provider": "anthropic", "model": "claude-fake-large", "task": "suggest", "stream": false, "status": 504, "duration_ms": 300001}
+```
+
+Com 2 retries do SDK, uma única requisição da F2 pode prender uma thread da aplicação por até ~15 min (3 × 300 s), embora o cliente tenha desistido aos 30 s.
+
+**Arquivo e trecho responsável.**
+
+- `app/helpdesk/config.py:9-13`: provider e modelo fixos por feature.
+- `app/helpdesk/classification.py:11`, `extraction.py:12`: `llm.call_openai(...)`; `suggestion.py:6`, `report.py:18`: `llm.call_anthropic(...)`. A feature escolhe o provider pelo nome da função, sem destino alternativo.
+- `app/helpdesk/llm.py:8-9`: clientes dos SDKs criados sem `timeout` e sem `max_retries`, portanto com 600 s de leitura e 2 retries.
+- `app/helpdesk/main.py:15-32`: rotas `def` executadas no threadpool do FastAPI; cada requisição presa ocupa uma thread enquanto o SDK espera.
+
+**Consequência arquitetural.** A disponibilidade de cada feature é exatamente a disponibilidade de um provider. Não existe destino alternativo nem limite de tempo menor que o da borda. Uma falha imediata vira 3 chamadas cobradas pelo provider, e uma trava segura threads e conexões por muito mais tempo do que alguém ainda espera a resposta.
+
+### Dor 4: trocar o modelo de uma feature exige mudar código e reconstruir a aplicação
+
+**Problema identificado.** O nome do modelo físico de cada feature é uma constante no código-fonte, copiada para dentro da imagem no build. Não há variável de ambiente nem configuração externa que o altere.
+
+**Comando utilizado.**
+
+```bash
+# 1. onde o modelo está definido, no repositório e dentro da imagem em execução
+grep -n "_MODEL" app/helpdesk/config.py
+docker compose exec app grep -n "_MODEL =" /srv/helpdesk/config.py
+# 2. o que a configuração lê do ambiente, e o que o container recebe
+grep -n "environ" app/helpdesk/config.py
+docker compose exec app env | grep -iE "model|FAKE_"
+# 3. troca temporária (requisito 1 permite; desfeita antes da tag v1-coupled)
+sed -i 's/^CLASSIFICATION_MODEL = "gpt-fake-large"/CLASSIFICATION_MODEL = "gpt-fake-mini"/' app/helpdesk/config.py
+curl -s -X POST localhost:8090/admin/reset
+time docker compose up -d --build app
+docker compose up -d --wait app
+curl -s -w ' status=%{http_code} tempo=%{time_total}s\n' -X POST localhost:8000/tickets/classification \
+  -H 'Content-Type: application/json' -d '{"ticket_id": "TK-00042", "text": "Meu pedido #481516 não chegou"}'
+curl -s 'localhost:8090/admin/calls?last=1'
+# reversão
+git checkout -- app/ && git diff --quiet a1aedd7 -- app/
+docker compose build app && docker compose up -d --wait app
+docker compose exec app grep -n CLASSIFICATION_MODEL /srv/helpdesk/config.py
+```
+
+**Resultado observado.**
+
+- Passo 1: os quatro modelos são literais, iguais no repositório e na imagem:
+  ```
+  10:CLASSIFICATION_MODEL = "gpt-fake-large"
+  11:EXTRACTION_MODEL = "gpt-fake-large"
+  12:SUGGESTION_MODEL = "claude-fake-large"
+  13:REPORT_MODEL = "claude-fake-large"
+  ```
+- Passo 2: a configuração só lê do ambiente as chaves dos providers (`3:OPENAI_API_KEY = os.environ["FAKE_OPENAI_KEY"]`, `4:ANTHROPIC_API_KEY = os.environ["FAKE_ANTHROPIC_KEY"]`). O container `app` não tem nenhuma variável com `MODEL`, mas recebe as duas chaves: `FAKE_ANTHROPIC_KEY=sk-ant-fake-0001` e `FAKE_OPENAI_KEY=sk-fake-openai-0001`.
+- Passo 3: só depois de editar o código **e** reconstruir a imagem, a F1 passou a usar o modelo novo. O corpo da resposta foi o mesmo (`{"ticket_id":"TK-00042","category":"delivery","priority":"medium"}`, já que a tarefa `classify` dá a mesma saída nos dois tamanhos), mas o tempo caiu para 0,46 s. Depois do `git checkout -- app/`, a imagem precisou ser reconstruída de novo para voltar ao `gpt-fake-large`. Ou seja, são dois builds e dois reinícios da `app` para testar e desfazer a troca de um modelo.
+
+**Status HTTP.** F1 `200` antes e depois da troca.
+
+**Tempo medido.** `docker compose up -d --build app`: 15,2 s (com cache das dependências); até a `app` ficar saudável de novo: 27,5 s desde o início do build. F1 com o `mini`, pela borda: `0.46 s` (contra `1.12 s` com o `large`).
+
+**Evidências do `/admin/calls`.** Todas as chamadas da F1 neste diagnóstico (e as 5 da suíte de caracterização) foram para o modelo fixado no código:
+
+```json
+{"ts": "2026-12-10T17:58:59.763+00:00", "provider": "openai", "model": "gpt-fake-large", "task": "classify", "stream": false, "status": 200, "input_tokens": 19, "output_tokens": 11, "duration_ms": 1076}
+```
+
+Passo 3: depois do rebuild, a mesma chamada foi para o modelo novo:
+
+```json
+{"ts": "2026-12-10T18:45:42.714+00:00", "provider": "openai", "model": "gpt-fake-mini", "task": "classify", "stream": false, "status": 200, "input_tokens": 11, "output_tokens": 12, "duration_ms": 381}
+```
+
+Depois da reversão e do novo build, a suíte de caracterização voltou a passar (30/30) e as chamadas da F1 voltaram para `gpt-fake-large`.
+
+**Arquivo e trecho responsável.**
+
+- `app/helpdesk/config.py:10-13`: `CLASSIFICATION_MODEL`, `EXTRACTION_MODEL`, `SUGGESTION_MODEL`, `REPORT_MODEL` como literais.
+- `app/Dockerfile:6`: `COPY helpdesk ./helpdesk`, o código (e o nome do modelo) fica dentro da imagem.
+- `compose.yaml:20`: `env_file: .env` entrega as chaves dos providers ao serviço `app`.
+
+**Consequência arquitetural.** A aplicação depende de um detalhe concreto e volátil, o modelo físico, em vez de uma capacidade lógica. Uma decisão de custo ou qualidade, que é de configuração, vira mudança de código, build e deploy. Junto com as chaves e o formato da API de cada provider também dentro de `app/`, é o acoplamento que o gateway deve inverter.
+
+---
+
+# Enunciado do desafio (original)
 
 ## Descrição
 
